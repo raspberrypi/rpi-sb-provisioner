@@ -483,6 +483,12 @@ namespace provisioner {
                     jsonResponse["valid"] = false;
                     jsonResponse["error"] = "Cipher must be aes-xts-plain64 or xchacha12,aes-adiantum-plain64";
                 }
+            } else if (fieldName == "RPI_DEVICE_STORAGE_SECTOR_SIZE") {
+                // The fastboot gadget decides which sizes it accepts
+                if (!fieldValue.empty() && !std::regex_match(fieldValue, std::regex("[1-9][0-9]*"))) {
+                    jsonResponse["valid"] = false;
+                    jsonResponse["error"] = "Sector size must be a whole number of bytes";
+                }
             } else if (fieldName == "CUSTOMER_KEY_PKCS11_NAME") {
                 if (!fieldValue.empty()) {
                     // Basic validation for PKCS11 format
