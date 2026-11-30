@@ -372,21 +372,22 @@ flash_timeout_for() {
 # hook's own flashes and the second staging buffer is freed between flashes.
 FLASH_PIPELINE=0
 
-# Arguments: $1 = the specifier flashes will use. Sets FLASH_PIPELINE when
-# fastbootd offers deferred writes. USB only: one session spans every
-# invocation while the board stays on its port, but each network connection
-# is a new session, which would discard the setting.
+# Sets FLASH_PIPELINE when fastbootd offers deferred writes. Asked of the USB
+# control session, which also turns them on for the TCP sessions a split-mode
+# flash uses, and collects those sessions' results. Skipped when control is
+# itself over the network: each connection is a new session, so neither the
+# setting nor the commit would reach the flash.
 probe_flash_pipeline() {
     FLASH_PIPELINE=0
-    case "$1" in
+    case "${FASTBOOT_DEVICE_SPECIFIER}" in
         tcp:*|udp:*)
-            log "Deferred flash writes skipped: flashing over the network"
+            log "Deferred flash writes skipped: no USB control session"
             return 0
             ;;
     esac
     # fastboot exits 0 when the device answers FAIL, as one without the
     # variable does, so only the answer itself says the pipeline is there.
-    _pfp_answer="$(timeout -k 5 "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "$1" getvar rpi-flash-pipeline 2>&1 |
+    _pfp_answer="$(timeout -k 5 "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "${FASTBOOT_DEVICE_SPECIFIER}" getvar rpi-flash-pipeline 2>&1 |
         grep -oP 'rpi-flash-pipeline: \K[^\r\n]*' || true)"
     case "${_pfp_answer}" in
         supported|enabled)
@@ -403,16 +404,18 @@ probe_flash_pipeline() {
 fastboot_flash() {
     _ff_size="$(stat -c%s "$3" 2>/dev/null || echo unknown)"
     _ff_deferred=0
+    # On, commit and off go to the USB control session even when $1 is a TCP
+    # route: the TCP session ends with the flash, so only USB can collect it.
     if [ "${FLASH_PIPELINE}" -eq 1 ] && \
-       timeout_nonfatal_secs "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "$1" oem flash-pipeline on; then
+       timeout_nonfatal_secs "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "${FASTBOOT_DEVICE_SPECIFIER}" oem flash-pipeline on; then
         _ff_deferred=1
     fi
     timeout_fatal_secs "$(flash_timeout_for "${_ff_size}")" fastboot -s "$1" flash "$2" "$3"
     if [ "${_ff_deferred}" -eq 1 ]; then
         # Collect the last chunk's write here, so its failure names this flash.
         # At most one chunk, fastbootd's 256 MiB download limit, is outstanding.
-        timeout_fatal_secs "$(flash_timeout_for 268435456)" fastboot -s "$1" oem flash-commit
-        timeout_nonfatal_secs "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "$1" oem flash-pipeline off || true
+        timeout_fatal_secs "$(flash_timeout_for 268435456)" fastboot -s "${FASTBOOT_DEVICE_SPECIFIER}" oem flash-commit
+        timeout_nonfatal_secs "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "${FASTBOOT_DEVICE_SPECIFIER}" oem flash-pipeline off || true
     fi
 }
 
