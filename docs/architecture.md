@@ -268,6 +268,7 @@ limit suited to its work:
 | `FASTBOOT_STORAGE_TIMEOUT`   | 120 s    | Partition tables, LUKS format and open                |
 | `FASTBOOT_ERASE_TIMEOUT`     | 900 s    | Erasing the whole device                              |
 | `FASTBOOT_PRESENCE_TIMEOUT`  | 10 s     | Checking the board is there before a long command     |
+| `FASTBOOT_TCP_ROUTE_WAIT`    | 15 s     | Split mode: waiting for a TCP route before flashing   |
 
 A flash is allowed 120 s plus time in proportion to its size, at an assumed
 5.5 MiB/s. Before any command longer than the presence limit, the board must
