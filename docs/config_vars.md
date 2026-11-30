@@ -405,7 +405,7 @@ The longest a customisation hook may run, in seconds. Defaults to `1800`. A hook
 
 The provisioning services also have their own overall limits: six hours for a provisioner, one hour for bootstrap and ten minutes for triage. A higher hook limit may also need a systemd drop-in raising `RuntimeMaxSec` for the service that runs the hook.
 
-## FASTBOOT_CONTROL_TIMEOUT, FASTBOOT_STORAGE_TIMEOUT, FASTBOOT_ERASE_TIMEOUT, FASTBOOT_PRESENCE_TIMEOUT
+## FASTBOOT_CONTROL_TIMEOUT, FASTBOOT_STORAGE_TIMEOUT, FASTBOOT_ERASE_TIMEOUT, FASTBOOT_PRESENCE_TIMEOUT, FASTBOOT_TCP_ROUTE_WAIT
 
 **Optional, set by hand**
 
@@ -417,6 +417,7 @@ Time limits, in seconds, on the fastboot commands the provisioner sends:
 | `FASTBOOT_STORAGE_TIMEOUT` | `120` | Partitioning, and LUKS format and open |
 | `FASTBOOT_ERASE_TIMEOUT` | `900` | Erasing the whole device |
 | `FASTBOOT_PRESENCE_TIMEOUT` | `10` | How long a board has to answer before, and if it goes away during, a long command |
+| `FASTBOOT_TCP_ROUTE_WAIT` | `15` | In split mode, how long to wait for the board's network address before flashing over USB instead; `0` does not wait |
 
 A flash is allowed time in proportion to its size. When a limit is reached the command is stopped, which fails the run for all but a few optional queries, and the reason reaches the device's log. The Options page cannot set these; a save from it keeps them.
 

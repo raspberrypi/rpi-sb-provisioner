@@ -566,6 +566,11 @@ rpi-sb-provisioner (2.4.0) unstable; urgency=high
     reach a customisation hook's own flashes. A fastbootd without the
     feature behaves as before.
 
+  * In split mode, wait up to FASTBOOT_TCP_ROUTE_WAIT seconds (15 by
+    default) for the board's network address before flashing, rather than
+    sending the image over USB. A naked run reaches its flash within
+    seconds, before the address is up.
+
   * Show a tick, not a literal "\2713", beside "PKCS#11 provider
     detected" and a configured PIN. Reported by Richard Oliver.
 

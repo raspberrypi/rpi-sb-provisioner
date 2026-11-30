@@ -127,6 +127,7 @@ with_lock() {
 BOUNDED_KILL_AFTER=10
 PROVISION_FAILED_REASON=
 : "${FASTBOOT_PRESENCE_TIMEOUT:=10}"  # is the board there, before a long call
+: "${FASTBOOT_TCP_ROUTE_WAIT:=15}"   # split mode: for the address before flashing
 
 # Runs "$@" under timeout(1), streaming its output and keeping a copy. Sets
 # BOUNDED_RC, BOUNDED_OUT (the copy, which the caller removes) and
@@ -558,6 +559,54 @@ _read_config() {
     fi
 }
 
+# Sets TCP_SPEC to a tcp: specifier that reaches this board, IPv6 preferred,
+# or empty when neither address answers.
+find_tcp_route() {
+    USE_IPV4=
+    USE_IPV6=
+    set +e
+    IPV6_ADDRESS="$(bounded_getvar ipv6-address | awk '/^ipv6-address:/ {print $2}')"
+    printf '%s' "${IPV6_ADDRESS}" | grep -Eqx '[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*(%[A-Za-z0-9_.-]+)?' || IPV6_ADDRESS=""
+    tcp_route_is_this_device "${IPV6_ADDRESS}"
+    USE_IPV6=$?
+    IPV4_ADDRESS="$(bounded_getvar ipv4-address | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
+    tcp_route_is_this_device "${IPV4_ADDRESS}"
+    USE_IPV4=$?
+    set -e
+
+    # Pick the best reachable TCP specifier (IPv6 preferred).
+    if [ "${USE_IPV6}" -eq 0 ]; then
+        TCP_SPEC="tcp:${IPV6_ADDRESS}"
+    elif [ "${USE_IPV4}" -eq 0 ]; then
+        TCP_SPEC="tcp:${IPV4_ADDRESS}"
+    else
+        TCP_SPEC=""
+    fi
+}
+
+# A board can reach its first flash before its address is up, and in split
+# mode would then send the whole image over USB. Give the route up to
+# FASTBOOT_TCP_ROUTE_WAIT seconds first; 0 flashes over USB without waiting.
+await_tcp_flash_route() {
+    [ "${TCP_DATA_PLANE_ONLY}" = "yes" ] || return 0
+    [ -z "${FASTBOOT_TCP_FLASH_SPECIFIER}" ] || return 0
+    [ "${FASTBOOT_TCP_ROUTE_WAIT}" -gt 0 ] 2>/dev/null || return 0
+    _atr_start=$(date +%s)
+    log "Waiting up to ${FASTBOOT_TCP_ROUTE_WAIT} s for a TCP route to flash over"
+    while :; do
+        _atr_left=$(( FASTBOOT_TCP_ROUTE_WAIT - ($(date +%s) - _atr_start) ))
+        [ "${_atr_left}" -gt 0 ] || break
+        sleep $(( _atr_left < 2 ? _atr_left : 2 ))
+        find_tcp_route
+        if [ -n "${TCP_SPEC}" ]; then
+            FASTBOOT_TCP_FLASH_SPECIFIER="${TCP_SPEC}"
+            log "Split-mode daemon: flash over ${TCP_SPEC}, routed after $(( $(date +%s) - _atr_start )) s"
+            return 0
+        fi
+    done
+    log "No TCP route after ${FASTBOOT_TCP_ROUTE_WAIT} s; flashing over USB"
+}
+
 # Initializes fastboot connection and device identification variables
 # Takes a fastboot device specifier (USB serial or network address) and:
 # 1. Verifies fastboot connectivity
@@ -617,26 +666,7 @@ setup_fastboot_and_id_vars() {
     TCP_DATA_PLANE_ONLY="$(get_variable tcp-data-plane-only)"
 
     announce_start "Testing Fastboot IP connectivity"
-    USE_IPV4=
-    USE_IPV6=
-    set +e
-    IPV6_ADDRESS="$(bounded_getvar ipv6-address | awk '/^ipv6-address:/ {print $2}')"
-    printf '%s' "${IPV6_ADDRESS}" | grep -Eqx '[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*(%[A-Za-z0-9_.-]+)?' || IPV6_ADDRESS=""
-    tcp_route_is_this_device "${IPV6_ADDRESS}"
-    USE_IPV6=$?
-    IPV4_ADDRESS="$(bounded_getvar ipv4-address | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
-    tcp_route_is_this_device "${IPV4_ADDRESS}"
-    USE_IPV4=$?
-    set -e
-
-    # Pick the best reachable TCP specifier (IPv6 preferred).
-    if [ "${USE_IPV6}" -eq 0 ]; then
-        TCP_SPEC="tcp:${IPV6_ADDRESS}"
-    elif [ "${USE_IPV4}" -eq 0 ]; then
-        TCP_SPEC="tcp:${IPV4_ADDRESS}"
-    else
-        TCP_SPEC=""
-    fi
+    find_tcp_route
 
     if [ "${TCP_DATA_PLANE_ONLY}" = "yes" ]; then
         # Split mode: keep control plane on USB and route flash over TCP if
