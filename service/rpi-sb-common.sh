@@ -127,6 +127,7 @@ with_lock() {
 BOUNDED_KILL_AFTER=10
 PROVISION_FAILED_REASON=
 : "${FASTBOOT_PRESENCE_TIMEOUT:=10}"  # is the board there, before a long call
+: "${FASTBOOT_TCP_ROUTE_WAIT:=15}"   # split mode: for the address before flashing
 
 # Runs "$@" under timeout(1), streaming its output and keeping a copy. Sets
 # BOUNDED_RC, BOUNDED_OUT (the copy, which the caller removes) and
@@ -372,40 +373,50 @@ flash_timeout_for() {
 # hook's own flashes and the second staging buffer is freed between flashes.
 FLASH_PIPELINE=0
 
-# Arguments: $1 = the specifier flashes will use. Sets FLASH_PIPELINE when
-# fastbootd offers deferred writes. USB only: one session spans every
-# invocation while the board stays on its port, but each network connection
-# is a new session, which would discard the setting.
+# Sets FLASH_PIPELINE when fastbootd offers deferred writes. Asked of the USB
+# control session, which also turns them on for the TCP sessions a split-mode
+# flash uses, and collects those sessions' results. Skipped when control is
+# itself over the network: each connection is a new session, so neither the
+# setting nor the commit would reach the flash.
 probe_flash_pipeline() {
     FLASH_PIPELINE=0
-    case "$1" in
+    case "${FASTBOOT_DEVICE_SPECIFIER}" in
         tcp:*|udp:*)
-            log "Deferred flash writes skipped: flashing over the network"
+            log "Deferred flash writes skipped: no USB control session"
             return 0
             ;;
     esac
-    if timeout_nonfatal_secs "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "$1" getvar rpi-flash-pipeline; then
-        FLASH_PIPELINE=1
-        log "Device offers deferred flash writes"
-    else
-        log "Device does not offer deferred flash writes; continuing without"
-    fi
+    # fastboot exits 0 when the device answers FAIL, as one without the
+    # variable does, so only the answer itself says the pipeline is there.
+    _pfp_answer="$(timeout -k 5 "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "${FASTBOOT_DEVICE_SPECIFIER}" getvar rpi-flash-pipeline 2>&1 |
+        grep -oP 'rpi-flash-pipeline: \K[^\r\n]*' || true)"
+    case "${_pfp_answer}" in
+        supported|enabled)
+            FLASH_PIPELINE=1
+            log "Device offers deferred flash writes"
+            ;;
+        *)
+            log "Device does not offer deferred flash writes; continuing without"
+            ;;
+    esac
 }
 
 # Arguments: $1 = fastboot specifier, $2 = partition, $3 = image file.
 fastboot_flash() {
     _ff_size="$(stat -c%s "$3" 2>/dev/null || echo unknown)"
     _ff_deferred=0
+    # On, commit and off go to the USB control session even when $1 is a TCP
+    # route: the TCP session ends with the flash, so only USB can collect it.
     if [ "${FLASH_PIPELINE}" -eq 1 ] && \
-       timeout_nonfatal_secs "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "$1" oem flash-pipeline on; then
+       timeout_nonfatal_secs "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "${FASTBOOT_DEVICE_SPECIFIER}" oem flash-pipeline on; then
         _ff_deferred=1
     fi
     timeout_fatal_secs "$(flash_timeout_for "${_ff_size}")" fastboot -s "$1" flash "$2" "$3"
     if [ "${_ff_deferred}" -eq 1 ]; then
         # Collect the last chunk's write here, so its failure names this flash.
         # At most one chunk, fastbootd's 256 MiB download limit, is outstanding.
-        timeout_fatal_secs "$(flash_timeout_for 268435456)" fastboot -s "$1" oem flash-commit
-        timeout_nonfatal_secs "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "$1" oem flash-pipeline off || true
+        timeout_fatal_secs "$(flash_timeout_for 268435456)" fastboot -s "${FASTBOOT_DEVICE_SPECIFIER}" oem flash-commit
+        timeout_nonfatal_secs "${FASTBOOT_CONTROL_TIMEOUT}" fastboot -s "${FASTBOOT_DEVICE_SPECIFIER}" oem flash-pipeline off || true
     fi
 }
 
@@ -548,6 +559,54 @@ _read_config() {
     fi
 }
 
+# Sets TCP_SPEC to a tcp: specifier that reaches this board, IPv6 preferred,
+# or empty when neither address answers.
+find_tcp_route() {
+    USE_IPV4=
+    USE_IPV6=
+    set +e
+    IPV6_ADDRESS="$(bounded_getvar ipv6-address | awk '/^ipv6-address:/ {print $2}')"
+    printf '%s' "${IPV6_ADDRESS}" | grep -Eqx '[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*(%[A-Za-z0-9_.-]+)?' || IPV6_ADDRESS=""
+    tcp_route_is_this_device "${IPV6_ADDRESS}"
+    USE_IPV6=$?
+    IPV4_ADDRESS="$(bounded_getvar ipv4-address | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
+    tcp_route_is_this_device "${IPV4_ADDRESS}"
+    USE_IPV4=$?
+    set -e
+
+    # Pick the best reachable TCP specifier (IPv6 preferred).
+    if [ "${USE_IPV6}" -eq 0 ]; then
+        TCP_SPEC="tcp:${IPV6_ADDRESS}"
+    elif [ "${USE_IPV4}" -eq 0 ]; then
+        TCP_SPEC="tcp:${IPV4_ADDRESS}"
+    else
+        TCP_SPEC=""
+    fi
+}
+
+# A board can reach its first flash before its address is up, and in split
+# mode would then send the whole image over USB. Give the route up to
+# FASTBOOT_TCP_ROUTE_WAIT seconds first; 0 flashes over USB without waiting.
+await_tcp_flash_route() {
+    [ "${TCP_DATA_PLANE_ONLY}" = "yes" ] || return 0
+    [ -z "${FASTBOOT_TCP_FLASH_SPECIFIER}" ] || return 0
+    [ "${FASTBOOT_TCP_ROUTE_WAIT}" -gt 0 ] 2>/dev/null || return 0
+    _atr_start=$(date +%s)
+    log "Waiting up to ${FASTBOOT_TCP_ROUTE_WAIT} s for a TCP route to flash over"
+    while :; do
+        _atr_left=$(( FASTBOOT_TCP_ROUTE_WAIT - ($(date +%s) - _atr_start) ))
+        [ "${_atr_left}" -gt 0 ] || break
+        sleep $(( _atr_left < 2 ? _atr_left : 2 ))
+        find_tcp_route
+        if [ -n "${TCP_SPEC}" ]; then
+            FASTBOOT_TCP_FLASH_SPECIFIER="${TCP_SPEC}"
+            log "Split-mode daemon: flash over ${TCP_SPEC}, routed after $(( $(date +%s) - _atr_start )) s"
+            return 0
+        fi
+    done
+    log "No TCP route after ${FASTBOOT_TCP_ROUTE_WAIT} s; flashing over USB"
+}
+
 # Initializes fastboot connection and device identification variables
 # Takes a fastboot device specifier (USB serial or network address) and:
 # 1. Verifies fastboot connectivity
@@ -607,26 +666,7 @@ setup_fastboot_and_id_vars() {
     TCP_DATA_PLANE_ONLY="$(get_variable tcp-data-plane-only)"
 
     announce_start "Testing Fastboot IP connectivity"
-    USE_IPV4=
-    USE_IPV6=
-    set +e
-    IPV6_ADDRESS="$(bounded_getvar ipv6-address | awk '/^ipv6-address:/ {print $2}')"
-    printf '%s' "${IPV6_ADDRESS}" | grep -Eqx '[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*(%[A-Za-z0-9_.-]+)?' || IPV6_ADDRESS=""
-    tcp_route_is_this_device "${IPV6_ADDRESS}"
-    USE_IPV6=$?
-    IPV4_ADDRESS="$(bounded_getvar ipv4-address | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
-    tcp_route_is_this_device "${IPV4_ADDRESS}"
-    USE_IPV4=$?
-    set -e
-
-    # Pick the best reachable TCP specifier (IPv6 preferred).
-    if [ "${USE_IPV6}" -eq 0 ]; then
-        TCP_SPEC="tcp:${IPV6_ADDRESS}"
-    elif [ "${USE_IPV4}" -eq 0 ]; then
-        TCP_SPEC="tcp:${IPV4_ADDRESS}"
-    else
-        TCP_SPEC=""
-    fi
+    find_tcp_route
 
     if [ "${TCP_DATA_PLANE_ONLY}" = "yes" ]; then
         # Split mode: keep control plane on USB and route flash over TCP if
