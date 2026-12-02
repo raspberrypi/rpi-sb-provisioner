@@ -542,7 +542,8 @@
                 
                 showSuccess('Reverted to default firmware');
             } else {
-                showError('Failed to clear firmware selection');
+                const errorData = await response.json().catch(() => ({}));
+                showError('Failed to clear firmware selection: ' + apiErrorMessage(errorData, response.statusText));
             }
         } catch (error) {
             console.error('Error clearing firmware:', error);

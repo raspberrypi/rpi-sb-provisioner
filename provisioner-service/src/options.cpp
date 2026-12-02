@@ -5,6 +5,7 @@
 #include <regex>
 #include <set>
 #include <algorithm>
+#include <mutex>
 
 #include "include/options.h"
 #include <drogon/HttpAppFramework.h>
@@ -14,6 +15,7 @@
 #include "include/schema_validator.h"
 #include "keywrap.h"
 #include "keyregistry.h"
+#include "osimage.h"
 #include <openssl/crypto.h>
 #include <systemd/sd-bus.h>
 #include <cstring>
@@ -111,6 +113,37 @@ namespace provisioner {
             } else {
                 LOG_WARN << "RPI_SB_WORKDIR path does not exist or is not a directory: " << workdir;
             }
+        }
+
+        struct WorkdirHold {
+            std::unique_lock<std::mutex> turn;
+            std::vector<osimage::ImageLock> runs;
+        };
+
+        // A change that empties RPI_SB_WORKDIR would delete the files a run is
+        // provisioning from. Each run holds its OS image's lock until it exits
+        // (hold_gold_master_os), so hold them all: answer 409 if any is held,
+        // otherwise keep new runs waiting until the change is made. Changes
+        // take turns, or one would take another's hold for a run.
+        std::optional<WorkdirHold> holdWorkdirFromRuns(
+                const HttpRequestPtr &req, const std::function<void(const HttpResponsePtr &)> &callback) {
+            auto workdir = utils::getConfigValue("RPI_SB_WORKDIR");
+            if (!workdir || workdir->empty()) return WorkdirHold{};
+            static std::mutex changes;
+            WorkdirHold held{std::unique_lock<std::mutex>(changes), {}};
+            std::error_code ec;
+            for (const auto &entry : std::filesystem::directory_iterator(osimage::LOCK_DIR, ec)) {
+                if (entry.path().extension() != ".lock") continue;
+                std::string why;
+                auto lock = osimage::ImageLock::tryExclusive(osimage::LOCK_DIR, entry.path().stem().string(), why);
+                if (!lock) {
+                    callback(utils::createErrorResponse(
+                        req, why, drogon::k409Conflict, "Devices Active", "DEVICES_ACTIVE"));
+                    return std::nullopt;
+                }
+                held.runs.push_back(std::move(*lock));
+            }
+            return held;
         }
     }
 
@@ -617,6 +650,10 @@ namespace provisioner {
                 updates[key] = value;
             }
 
+            // Every save empties the workdir below.
+            const auto held = holdWorkdirFromRuns(req, callback);
+            if (!held) return;
+
             // Persist atomically under the shared config-write lock. Returns the
             // full merged config, which the side-effect handling below (workdir
             // clear, manufacturing DB creation) needs.
@@ -726,6 +763,9 @@ namespace provisioner {
             }
 
             LOG_INFO << "Clearing contents of RPI_SB_WORKDIR: " << workdir;
+
+            const auto held = holdWorkdirFromRuns(req, callback);
+            if (!held) return;
 
             if (std::filesystem::exists(workdir)) {
                 if (std::filesystem::is_directory(workdir)) {
@@ -965,6 +1005,10 @@ namespace provisioner {
                     return;
                 }
             }
+
+            // The workdir is emptied below.
+            const auto held = holdWorkdirFromRuns(req, callback);
+            if (!held) return;
 
             // Update config with the selected firmware path (atomic, locked).
             if (!utils::setConfigValue("RPI_DEVICE_FIRMWARE_FILE", selectedFirmware, auth::username(req))) {
@@ -1275,7 +1319,24 @@ namespace provisioner {
             }
 
             std::string destPath = keyStorageDir + "/" + safeFilename;
-            
+
+            keyregistry::ensureMigratedFromConfig();
+            // An upload makes the key active, as scripts expect. The web page
+            // asks for activate=if-none: a key replaces the active one only
+            // when an operator chooses it, as an image does.
+            bool activate = true;
+            if (fileParser.getParameter<std::string>("activate") == "if-none") {
+                keyregistry::RegistrySnapshot current;
+                activate = !keyregistry::load(current) || current.activeKeyId.empty();
+            }
+            // Activating empties the workdir below; refuse before the file is
+            // saved, which may replace a key already registered.
+            std::optional<WorkdirHold> held;
+            if (activate) {
+                held = holdWorkdirFromRuns(req, callback);
+                if (!held) return;
+            }
+
             // Save the file
             try {
                 file.saveAs(destPath);
@@ -1384,15 +1445,6 @@ namespace provisioner {
                                        std::istreambuf_iterator<char>());
                 }());
 
-            keyregistry::ensureMigratedFromConfig();
-            // An upload makes the key active, as scripts expect. The web page
-            // asks for activate=if-none: a key replaces the active one only
-            // when an operator chooses it, as an image does.
-            bool activate = true;
-            if (fileParser.getParameter<std::string>("activate") == "if-none") {
-                keyregistry::RegistrySnapshot current;
-                activate = !keyregistry::load(current) || current.activeKeyId.empty();
-            }
             const auto keyIdOpt = keyregistry::addPemKey(
                 destPath, safeFilename, keyInfo, keyWrapped, activate, auth::username(req));
             if (!keyIdOpt) {
@@ -1492,6 +1544,9 @@ namespace provisioner {
             }
 
             const std::string id = (*jsonBody)["id"].asString();
+            // A changed key empties the workdir below.
+            const auto held = holdWorkdirFromRuns(req, callback);
+            if (!held) return;
             std::string errorOut;
             const bool fingerprintChanged = keyregistry::activateKey(id, errorOut, auth::username(req));
             if (!errorOut.empty()) {
@@ -1606,6 +1661,12 @@ namespace provisioner {
                 return std::nullopt;
             }();
 
+            // Activating another key empties the workdir below.
+            std::optional<WorkdirHold> held;
+            if (activate) {
+                held = holdWorkdirFromRuns(req, callback);
+                if (!held) return;
+            }
             const auto keyIdOpt = keyregistry::addPkcs11Key(uri, label, keyInfo, activate, auth::username(req));
             if (!keyIdOpt) {
                 auto resp = provisioner::utils::createErrorResponse(

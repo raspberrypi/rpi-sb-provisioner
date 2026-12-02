@@ -351,7 +351,7 @@ class Images(UITest):
         self.open_details("uitest-unsafe.img")
         self.b.accept_confirm()
         self.b.press(self.detail_button("Clear Cached Files"))
-        self.b.wait_text("#error-text", "Failed to clear cache")
+        self.b.wait_text("#error-text", "Failed to clear cache: Not clearing RPI_SB_WORKDIR")
         self.assertTrue(self.on_station("uitest-unsafe.img"))
 
     def test_fde_only_has_no_boot_package(self):
