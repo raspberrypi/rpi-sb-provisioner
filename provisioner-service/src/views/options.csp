@@ -3177,9 +3177,10 @@
                         setTimeout(() => fieldElement.classList.remove('valid'), 2000);
                     }
                 } else {
+                    const errorData = await saveResponse.json().catch(() => ({}));
                     if (feedbackDiv) {
                         feedbackDiv.className = 'field-feedback error';
-                        feedbackDiv.textContent = 'Could not save \u2014 the value is unchanged.';
+                        feedbackDiv.textContent = apiErrorMessage(errorData, 'Could not save \u2014 the value is unchanged.');
                     }
                 }
             } catch (error) {
