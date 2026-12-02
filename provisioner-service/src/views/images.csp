@@ -704,7 +704,8 @@
                 
                 showSuccess('Image "' + name + '" selected');
             } else {
-                showError('Failed to select image');
+                const errorData = await response.json().catch(() => ({}));
+                showError('Failed to select image: ' + apiErrorMessage(errorData, response.statusText));
             }
         } catch (error) {
             console.error('Error selecting image:', error);
@@ -954,7 +955,8 @@
             if (response.ok) {
                 showSuccess('Cache cleared for "' + name + '"');
             } else {
-                showError('Failed to clear cache');
+                const errorData = await response.json().catch(() => ({}));
+                showError('Failed to clear cache: ' + apiErrorMessage(errorData, response.statusText));
             }
         } catch (error) {
             console.error('Error clearing cache:', error);
