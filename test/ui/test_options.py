@@ -204,6 +204,43 @@ class Options(UITest):
         self.assertEqual(before, self.station.sh("ls /srv/rpi-sb-provisioner/images"))
         self.assertTrue(before.strip(), "the station should have an image to protect")
 
+    def hold_a_run(self):
+        """Holds an OS image as a provisioning run does, until the test ends."""
+        lock = "/srv/rpi-sb-provisioner/locks/os-image/uitest-run.img.lock"
+        self.station.sh(f"""
+            systemctl stop uitest-run 2>/dev/null || true
+            systemd-run --quiet --collect --unit=uitest-run sh -c \
+                '. /usr/bin/rpi-sb-common.sh; hold_gold_master_os /srv/rpi-sb-provisioner/images/uitest-run.img && exec sleep 600'
+            for i in $(seq 50); do
+                flock -n -x {lock} true || exit 0
+                sleep 0.1
+            done
+            echo never held >&2; exit 1
+        """)
+        self.addCleanup(lambda: self.station.sh(f"systemctl stop uitest-run 2>/dev/null; rm -f {lock}", check=False))
+
+    def test_the_workdir_is_not_emptied_under_a_run(self):
+        self.station.sh(f"install -d -m 0700 {WORKDIR} && touch {WORKDIR}/rootfs-temporary.simg")
+        self.addCleanup(lambda: self.station.sh(f"rm -rf {WORKDIR}", check=False))
+        self.station.set_config(RPI_SB_WORKDIR=WORKDIR)
+        self.hold_a_run()
+        self.b.get("/options/get")
+
+        self.type_and_leave("RPI_CONNECT_DESCRIPTION", "saved during a run")
+        self.b.wait_text("#feedback-RPI_CONNECT_DESCRIPTION", "being provisioned")
+        self.assertEqual("", self.cfg("RPI_CONNECT_DESCRIPTION"), "nothing is saved")
+        for path, body in (("/options/clear-workdir", None), ("/options/firmware/set", {"firmware_path": ""})):
+            status, _ = self.b.fetch(path, "POST", body)
+            self.assertEqual(409, status, path)
+        self.assertEqual("rootfs-temporary.simg", self.station.sh(f"ls -A {WORKDIR}").strip(),
+                         "the run keeps its files")
+
+        # The run ends: saving works again, and empties the workdir as before.
+        self.station.sh("systemctl stop uitest-run")
+        self.type_and_leave("RPI_CONNECT_DESCRIPTION", "saved after the run")
+        self.saved("RPI_CONNECT_DESCRIPTION", "saved after the run")
+        self.assertEqual("", self.station.sh(f"ls -A {WORKDIR}").strip())
+
     def test_manufacturing_database_path(self):
         self.type_and_leave("RPI_SB_PROVISIONER_MANUFACTURING_DB", "")
         self.refused("RPI_SB_PROVISIONER_MANUFACTURING_DB", "mandatory")
