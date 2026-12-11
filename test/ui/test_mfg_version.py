@@ -1,5 +1,6 @@
 """Bootloader manufacture versions: a board's OTP names the oldest bootloader
-it runs, and bootstrap refuses an older one before writing anything."""
+it runs, and bootstrap refuses an older one. A board's one recovery pass must
+show, in recovery.bin's own metadata, that it wrote what it was sent (#386)."""
 import http.client
 import time
 import urllib.parse
@@ -14,43 +15,59 @@ STATE = "/srv/rpi-sb-provisioner/state.db"
 SERIAL = "mfgv0001"
 DOCS = "https://github.com/raspberrypi/rpi-eeprom#minimum-bootloader-version-min_boot_ver"
 
-# Runs check_bootloader_mfg_version from the installed rpi-sb-common.sh, as
-# bootstrap would, against a stand-in rpiboot that reports {hardware} and
-# prints what it was asked to serve. Bootstrap's own log, die and
-# record_state print instead. Under set -e, as bootstrap is.
+# Runs one EEPROM pass as bootstrap does, with check_bootloader_mfg_version,
+# clear_recovery_metadata and verify_recovery_pass from the installed
+# rpi-sb-common.sh, against a stand-in rpiboot that prints what it was asked
+# to serve and leaves {metadata}, as recovery.bin would; a board in its
+# bootloader's RPIBOOT leaves none. Bootstrap's own log, die and record_state
+# print instead. Under set -e, as bootstrap is.
 CHECK = r"""
 set -e
 . /usr/bin/rpi-sb-common.sh
 W=$(mktemp -d)
 RPI_SB_WORKDIR=$W METADATA_DIR=$W/meta MFG_VERSIONS=$W/mfg-versions MFG_VERSION_CACHE=$W/cache
-BOARD_MFG_VER="" BOARD_MFG_VER_READ="" BOOTSTRAP_ABORTED=BOOTSTRAP-ABORTED
+BOARD_MFG_VER="" STATE_PREFIX=BOOTSTRAP
 TARGET_DEVICE_SERIAL={serial} TARGET_DEVICE_PATH=/dev/bus/usb/001/009 TARGET_USB_PATH=1-1
 BOOTLOADER_UPDATE_IMAGE=/usr/lib/firmware/raspberrypi/bootloader-2712/default/pieeprom-2026-09-12.bin
 PROVISION_FAILURE_FLAG=$W/permanent
 mkdir -p "$METADATA_DIR" "$MFG_VERSION_CACHE"
 {remembered}
+# Left by an earlier pass, or by another board on this USB device number.
+printf '{{\n\t"EEPROM_UPDATE": "success",\n\t"SECURE_BOOT_PROVISION": "success"\n}}\n' > "$METADATA_DIR/stale.json"
 log() {{ echo "LOG: $*"; }}
 die() {{ echo "DIE: $* [reason=$PROVISION_FAILED_REASON permanent=$PROVISION_FAILURE_PERMANENT]"; exit 3; }}
 record_state() {{ echo "STATE: $2"; }}
 timeout_fatal_secs() {{ shift; "$@"; }}
 rpiboot() {{
     echo "RPIBOOT: $(ls "$4" | tr '\n' ' ')| $(tr '\n' ';' < "$4/config.txt")"
-    printf '{{\n\t"USER_SERIAL_NUM": "{serial}"{hardware}\n}}\n' > "$2/board.json"
+    {write}
 }}
 S=$W/serve
 mkdir -p "$S"
-printf 'program_pubkey=1\nbootloader_allow_mfg_downgrade=1\nrecovery_reboot=1\n' > "$S/config.txt"
+printf 'program_pubkey=1\nbootloader_allow_mfg_downgrade=1\nset_reboot_order=0x3\nrecovery_reboot=1\n' > "$S/config.txt"
 echo code > "$S/bootcode5.bin"
 echo sig > "$S/pieeprom.sig"
 {image}
 trap 'echo "VERSIONS: $(tr "\n" ";" < $MFG_VERSIONS 2>/dev/null)"; echo "CACHE: $(cat $MFG_VERSION_CACHE/* 2>/dev/null)"; echo "CONFIG: $(tr "\n" ";" < $S/config.txt)"; rm -rf $W' EXIT
 check_bootloader_mfg_version "$S"
+clear_recovery_metadata
+rpiboot -j "$METADATA_DIR" -d "$S" -p "$TARGET_USB_PATH"
+verify_recovery_pass "$S"
 echo PASSED
 """
 
 
-def hardware_info(version):
-    return f',\n\t"HARDWARE_INFO": "{version << 16:08x}"' if version is not None else ""
+def metadata(serial, board, eeprom="success", key="success"):
+    """What recovery.bin reports: HARDWARE_INFO carries the version."""
+    fields = [f'"USER_SERIAL_NUM": "{serial}"']
+    if board is not None:
+        fields.append(f'"HARDWARE_INFO": "{board << 16:08x}"')
+    if eeprom is not None:
+        fields.append(f'"EEPROM_UPDATE": "{eeprom}"')
+    if key is not None:
+        fields.append(f'"SECURE_BOOT_PROVISION": "{key}"')
+    body = ",\\n\\t".join(f.replace('"', '\\"') for f in fields)
+    return f'printf "{{\\n\\t{body}\\n}}\\n" > "$2/board.json"'
 
 
 def image(version):
@@ -63,30 +80,35 @@ def image(version):
 class BootstrapCheck(UITest):
     sign_in_first = False
 
-    def run_check(self, board, served, serial=SERIAL, remembered=None, no_image=False):
+    def run_check(self, board, served, serial=SERIAL, remembered=None, no_image=False,
+                  eeprom="success", key="success", recovery_ran=True):
         script = CHECK.format(
-            serial=serial, hardware=hardware_info(board),
+            serial=serial,
+            write=metadata(serial, board, eeprom, key) if recovery_ran else ":",
             image="" if no_image else image(served),
             remembered=f"echo {remembered} > $MFG_VERSION_CACHE/{serial}" if remembered is not None else "")
         return self.station.sh(script, check=False)
 
-    def test_an_older_bootloader_is_refused_before_anything_is_written(self):
-        out = self.run_check(board=2, served=1)
+    def passes(self, out):
+        return [l for l in out.splitlines() if l.startswith("RPIBOOT:")]
+
+    def test_one_pass_serves_everything_at_once(self):
+        out = self.run_check(board=2, served=3)
+        self.assertIn("PASSED", out)
+        self.assertEqual(["RPIBOOT: bootcode5.bin config.txt pieeprom.bin pieeprom.sig | "
+                          "program_pubkey=1;set_reboot_order=0x3;recovery_reboot=1;"], self.passes(out))
+        self.assertIn("VERSIONS: board_mfg_version=2;bootloader_mfg_version=3;", out)
+        self.assertIn("CACHE: 2", out)
+
+    def test_an_older_bootloader_is_refused_after_its_first_pass(self):
+        out = self.run_check(board=2, served=1, eeprom="failed")
         self.assertIn("needs bootloader manufacture version 2 or later", out)
         self.assertIn("pieeprom-2026-09-12.bin, is version 1", out)
         self.assertIn("reason=bootloader-too-old permanent=1", out)
-        self.assertIn("STATE: BOOTSTRAP-ABORTED", out)
+        self.assertEqual(1, out.count("STATE: BOOTSTRAP-ABORTED"), "recorded once")
+        self.assertIn("LOG: This board needs", out)
         self.assertNotIn("PASSED", out)
-        # One pass, serving the recovery code alone: no image, no OTP request.
-        passes = [l for l in out.splitlines() if l.startswith("RPIBOOT:")]
-        self.assertEqual(["RPIBOOT: bootcode5.bin config.txt | set_reboot_order=0x3;recovery_reboot=1;"], passes)
-        self.assertIn("CACHE: 2", out)
-
-    def test_a_new_enough_bootloader_goes_ahead(self):
-        out = self.run_check(board=2, served=3)
-        self.assertIn("PASSED", out)
-        self.assertIn("VERSIONS: board_mfg_version=2;bootloader_mfg_version=3;", out)
-        self.assertIn("CACHE: 2", out)
+        self.assertIn("CACHE: 2", out, "so its next run is refused before any pass")
 
     def test_equal_versions_go_ahead(self):
         self.assertIn("PASSED", self.run_check(board=1, served=1))
@@ -104,11 +126,12 @@ class BootstrapCheck(UITest):
         self.assertIn("VERSIONS: board_mfg_version=;bootloader_mfg_version=1;", out)
         self.assertIn("CACHE: \n", out + "\n", "an unknown version is not remembered")
 
-    def test_a_remembered_version_needs_no_extra_pass(self):
+    def test_a_remembered_version_is_refused_before_any_pass(self):
         out = self.run_check(board=0, served=2, remembered=3)
-        self.assertNotIn("RPIBOOT:", out)
+        self.assertEqual([], self.passes(out))
         self.assertIn("as read before", out)
         self.assertIn("needs bootloader manufacture version 3", out)
+        self.assertIn("reason=bootloader-too-old permanent=1", out)
 
     def test_a_device_path_is_not_remembered_as_a_serial(self):
         out = self.run_check(board=2, served=2, serial="/dev/bus/usb/001/009")
@@ -116,13 +139,34 @@ class BootstrapCheck(UITest):
         self.assertIn("CACHE: \n", out + "\n")
 
     def test_nothing_to_write_means_nothing_to_check(self):
-        out = self.run_check(board=9, served=None, no_image=True)
+        out = self.run_check(board=9, served=None, no_image=True, eeprom=None)
         self.assertIn("PASSED", out)
-        self.assertNotIn("RPIBOOT:", out)
+        self.assertIn("VERSIONS: \n", out + "\n")
 
     def test_the_downgrade_override_is_never_sent(self):
         out = self.run_check(board=1, served=1)
-        self.assertIn("CONFIG: program_pubkey=1;recovery_reboot=1;", out)
+        self.assertIn("CONFIG: program_pubkey=1;set_reboot_order=0x3;recovery_reboot=1;", out)
+
+    def test_a_board_in_its_bootloaders_rpiboot_wrote_nothing(self):
+        # The earlier pass's metadata is still there; it must not count.
+        out = self.run_check(board=0, served=3, recovery_ran=False)
+        self.assertIn("LOG: The board did not run recovery.bin", out, "the reason reaches the device's log")
+        self.assertIn("reason=recovery-not-run permanent=", out)
+        self.assertEqual(1, out.count("STATE: BOOTSTRAP-ABORTED"), "recorded once")
+        self.assertNotIn("permanent=1", out, "connecting it again can work")
+        self.assertIn("STATE: BOOTSTRAP-ABORTED", out)
+        self.assertNotIn("PASSED", out)
+
+    def test_an_eeprom_update_not_reported_fails(self):
+        for eeprom in ("failed", None):
+            out = self.run_check(board=0, served=3, eeprom=eeprom)
+            self.assertIn("did not report the EEPROM update as written", out, eeprom)
+            self.assertIn("reason=recovery-failed", out, eeprom)
+
+    def test_a_key_not_reported_fails(self):
+        out = self.run_check(board=0, served=3, key="failed")
+        self.assertIn("did not report the customer key as written (SECURE_BOOT_PROVISION: failed)", out)
+        self.assertIn("reason=recovery-failed", out)
 
     def test_mfg_ver_is_read_before_hardware_info(self):
         out = self.station.sh(r"""

@@ -218,16 +218,14 @@ record_requested_locks() {
 }
 
 # Bootloader manufacture versions. OTP records the oldest bootloader a board
-# runs. recovery.bin from 2026-09-23 refuses an older image, and an earlier one
-# writes it regardless, so the board's version is read in a pass that writes
-# nothing, and a bootloader too old is refused before any EEPROM or OTP write.
-# OTP only counts up, so a version read once stands for that serial.
+# runs, and recovery.bin refuses an older image. A version read once stands for
+# that serial, as OTP only counts up, so a remembered one is checked before
+# writing; a board's first version comes from its one recovery pass.
 MFG_VERSIONS="${EARLY_LOG_DIRECTORY}/mfg-versions"
 rm -f "${MFG_VERSIONS}"
 MFG_VERSION_CACHE="/var/lib/rpi-sb-provisioner/mfg-version"
 BOARD_MFG_VER=""
-BOARD_MFG_VER_READ=""
-# read_board_mfg_version and check_bootloader_mfg_version are in rpi-sb-common.sh.
+# check_bootloader_mfg_version and verify_recovery_pass are in rpi-sb-common.sh.
 
 # Sets the global BOARD_TYPE (2-digit hex string of bits 4..11 of OTP
 # USER_BOARDREV; e.g. "17" for Pi 5, "18" for CM5) and BOARD_NAME for
@@ -838,9 +836,13 @@ if [ "$ALLOW_SIGNED_BOOT" -eq 1 ]; then
             BOOTLOADER_SERVE_DIR="${REPROVISION_DIR:-${SECURE_BOOTLOADER_DIRECTORY}}"
             record_progress "EEPROM-UPDATING"
             ensure_recovery_support_files "${BOOTLOADER_SERVE_DIR}" "${BOOTCODE_FLASHING_NAME}"
-            [ "${SPECIAL_FLAG_SKIP_EEPROM}" -eq 0 ] && check_bootloader_mfg_version "${BOOTLOADER_SERVE_DIR}"
-            [ "${SPECIAL_FLAG_SKIP_EEPROM}" -eq 0 ] && timeout_fatal_secs 60 rpiboot -j "${METADATA_DIR}" -d "${BOOTLOADER_SERVE_DIR}" -p "${TARGET_USB_PATH}" &&
+            if [ "${SPECIAL_FLAG_SKIP_EEPROM}" -eq 0 ]; then
+                check_bootloader_mfg_version "${BOOTLOADER_SERVE_DIR}"
+                clear_recovery_metadata
+                timeout_fatal_secs 60 rpiboot -j "${METADATA_DIR}" -d "${BOOTLOADER_SERVE_DIR}" -p "${TARGET_USB_PATH}"
+                verify_recovery_pass "${BOOTLOADER_SERVE_DIR}"
                 record_requested_locks "${BOOTLOADER_SERVE_DIR}"
+            fi
             extract_board_type
         else
             # NB: config.txt is the marker the branch above uses to decide the
@@ -979,9 +981,13 @@ if [ "$ALLOW_SIGNED_BOOT" -eq 1 ]; then
                 BOOTLOADER_SERVE_DIR="${REPROVISION_DIR:-${SECURE_BOOTLOADER_DIRECTORY}}"
                 record_progress "EEPROM-UPDATING"
                 ensure_recovery_support_files "${BOOTLOADER_SERVE_DIR}" "${BOOTCODE_FLASHING_NAME}"
-                [ "${SPECIAL_FLAG_SKIP_EEPROM}" -eq 0 ] && check_bootloader_mfg_version "${BOOTLOADER_SERVE_DIR}"
-                [ "${SPECIAL_FLAG_SKIP_EEPROM}" -eq 0 ] && timeout_fatal_secs 60 rpiboot -j "${METADATA_DIR}" -d "${BOOTLOADER_SERVE_DIR}" -p "${TARGET_USB_PATH}" &&
+                if [ "${SPECIAL_FLAG_SKIP_EEPROM}" -eq 0 ]; then
+                    check_bootloader_mfg_version "${BOOTLOADER_SERVE_DIR}"
+                    clear_recovery_metadata
+                    timeout_fatal_secs 60 rpiboot -j "${METADATA_DIR}" -d "${BOOTLOADER_SERVE_DIR}" -p "${TARGET_USB_PATH}"
+                    verify_recovery_pass "${BOOTLOADER_SERVE_DIR}"
                     record_requested_locks "${BOOTLOADER_SERVE_DIR}"
+                fi
             extract_board_type
             else
                 log "No key specified, skipping eeprom update"
@@ -1136,9 +1142,13 @@ if [ "$ALLOW_SIGNED_BOOT" -eq 1 ]; then
                     record_progress "EEPROM-UPDATING"
                     log "Updating EEPROM to latest version"
                     ensure_recovery_support_files "${NON_SECURE_BOOTLOADER_DIRECTORY}" "${BOOTCODE_FLASHING_NAME}"
-                    [ "${SPECIAL_FLAG_SKIP_EEPROM}" -eq 0 ] && check_bootloader_mfg_version "${NON_SECURE_BOOTLOADER_DIRECTORY}"
-                    [ "${SPECIAL_FLAG_SKIP_EEPROM}" -eq 0 ] && timeout_fatal_secs 60 rpiboot -j "${METADATA_DIR}" -d "${NON_SECURE_BOOTLOADER_DIRECTORY}" -p "${TARGET_USB_PATH}" &&
+                    if [ "${SPECIAL_FLAG_SKIP_EEPROM}" -eq 0 ]; then
+                        check_bootloader_mfg_version "${NON_SECURE_BOOTLOADER_DIRECTORY}"
+                        clear_recovery_metadata
+                        timeout_fatal_secs 60 rpiboot -j "${METADATA_DIR}" -d "${NON_SECURE_BOOTLOADER_DIRECTORY}" -p "${TARGET_USB_PATH}"
+                        verify_recovery_pass "${NON_SECURE_BOOTLOADER_DIRECTORY}"
                         record_requested_locks "${NON_SECURE_BOOTLOADER_DIRECTORY}"
+                    fi
                     extract_board_type
                     log "EEPROM update completed. Device rebooted."
                 else

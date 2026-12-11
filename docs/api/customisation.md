@@ -327,7 +327,9 @@ Manufacturing metadata is not available on failure.
 
 | `PROVISION_FAILED_REASON` | Meaning |
 | --- | --- |
-| `bootloader-too-old` | The bootloader to be written is older than the board's manufacture version, from its OTP, allows. Nothing was written. Choose newer firmware; the failure is marked permanent. |
+| `bootloader-too-old` | The bootloader to be written is older than the board's manufacture version, from its OTP, allows. The board's `recovery.bin` refuses it, or, for a board seen before, the station does without writing anything. Choose newer firmware; the failure is marked permanent. |
+| `recovery-not-run` | The board did not run `recovery.bin`, so nothing was written: it was not in the boot ROM's RPIBOOT mode. Power it off and connect it again. |
+| `recovery-failed` | `recovery.bin` ran but did not report the EEPROM update or customer key as written. |
 | `bootcode-refused` | The board refused its bootcode. It may already hold a customer key in OTP and need the reprovision flag, or the USB cable or connection may be faulty. The failure is marked permanent. |
 | `board-absent` | The board did not answer before a long fastboot command. |
 | `board-lost` | The board went away part-way through a long fastboot command. |
